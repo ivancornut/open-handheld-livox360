@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mid-360S live view</title>
+<style>
+  :root { color-scheme: dark; font: 14px/1.4 system-ui, sans-serif; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: #101412; color: #e4e9e5; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #panel { position: absolute; top: 12px; left: 12px; width: 230px; padding: 12px 14px;
+           background: #1a201ded; border: 1px solid #333c37; border-radius: 8px; }
+  #state { font-weight: 600; }
+  #state.bad { color: #ff9d7a; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 8px 0; }
+  dt { color: #9faaa3; } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; }
+  select, input[type=range] { width: 120px; }
+  #scan, #record { padding: 9px 0; font-weight: 600; }
+  #record.on { background: #b3261e; color: #fff; }
+  #file { margin-top: 6px; font-size: 12px; color: #9faaa3; overflow-wrap: anywhere; }
+  #file.bad { color: #ff9d7a; }
+  .row { display: flex; gap: 6px; margin-top: 10px; }
+  button { flex: 1; padding: 5px 0; }
+  #legend { margin-top: 10px; }
+  #bar { height: 8px; border-radius: 2px; }
+  #ends { display: flex; justify-content: space-between; font-size: 12px; color: #9faaa3; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel">
+  <div id="state" role="status">Connecting…</div>
+  <dl>
+    <dt>Points in last second</dt><dd id="points">–</dd>
+    <dt>No echo</dt><dd id="empty">–</dd>
+    <dt>Lost packets</dt><dd id="lost">–</dd>
+    <dt>Median range</dt><dd id="range">–</dd>
+  </dl>
+  <label>Colour <select id="colour">
+    <option value="0">Height</option><option value="1">Distance</option><option value="2">Reflectivity</option>
+  </select></label>
+  <label>Show last <select id="keep">
+    <option value="1">1 second</option><option value="3">3 seconds</option><option value="10">10 seconds</option>
+  </select></label>
+  <label>Point size <input id="size" type="range" min="1" max="6" step="0.5" value="2"></label>
+  <label>Hide doubtful points <input id="clean" type="checkbox"></label>
+  <div class="row"><button id="scan" disabled>Stop scan</button><button id="record" disabled>Record</button></div>
+  <div id="file" role="status"></div>
+  <div class="row"><button id="pause">Pause view</button><button id="top">Top</button><button id="reset">Reset view</button></div>
+  <div id="legend"><div id="bar"></div><div id="ends"><span id="lo"></span><span id="hi"></span></div></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('view');
+const gl = canvas.getContext('webgl', {antialias: false});
+if (!gl) $('state').textContent = 'This browser cannot show 3D (WebGL is off).';
+
+// Viridis, sampled at five points.
+const RAMP = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
+$('bar').style.background = `linear-gradient(90deg, ${RAMP.map(c => `rgb(${c})`).join(',')})`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+const ramp = RAMP.map(c => `vec3(${c.map(v => (v / 255).toFixed(4)).join(',')})`);
+const points = program(`
+  attribute vec3 pos; attribute float refl; attribute float tag;
+  uniform mat4 mvp; uniform float size, mode, clean; uniform vec2 span;
+  varying vec3 col;
+  void main() {
+    gl_Position = mvp * vec4(pos, 1.0);
+    // Any non-zero 2-bit field in bits 0-5 marks a lower-confidence point.
+    if (clean > 0.5 && mod(tag, 64.0) > 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = size;
+    float v = mode < 0.5 ? pos.z : mode < 1.5 ? length(pos) : refl;
+    float t = clamp((v - span.x) / max(span.y - span.x, 1e-6), 0.0, 1.0) * 4.0;
+    col = mix(${ramp[0]}, ${ramp[1]}, clamp(t, 0.0, 1.0));
+    col = mix(col, ${ramp[2]}, clamp(t - 1.0, 0.0, 1.0));
+    col = mix(col, ${ramp[3]}, clamp(t - 2.0, 0.0, 1.0));
+    col = mix(col, ${ramp[4]}, clamp(t - 3.0, 0.0, 1.0));
+  }`, `precision mediump float; varying vec3 col; void main() { gl_FragColor = vec4(col, 1.0); }`);
+const lines = program(`attribute vec3 pos; attribute vec3 rgb; uniform mat4 mvp; varying vec3 col;
+  void main() { gl_Position = mvp * vec4(pos, 1.0); col = rgb; }`,
+  `precision mediump float; varying vec3 col; void main() { gl_FragColor = vec4(col, 1.0); }`);
+
+// Sensor axes: x red, y green, z blue, 1 m each.
+const axes = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, axes);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+  0,0,0, 1,.3,.3, 1,0,0, 1,.3,.3,  0,0,0, .3,1,.3, 0,1,0, .3,1,.3,  0,0,0, .4,.6,1, 0,0,1, .4,.6,1]), gl.STATIC_DRAW);
+
+const HOME = {yaw: -2.2, pitch: 0.5, dist: 15, target: [0, 0, 0]};
+let cam = structuredClone(HOME), clouds = [], paused = false, dirty = true;
+
+function multiply(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r] * b[c*4+k];
+  return o;
+}
+function basis() {
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch), cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  return {back: [cp*cy, cp*sy, sp], right: [-sy, cy, 0], up: [-sp*cy, -sp*sy, cp]};
+}
+function matrix() {
+  const {back, right, up} = basis();
+  const eye = cam.target.map((t, i) => t + back[i] * cam.dist);
+  const d = v => -(v[0]*eye[0] + v[1]*eye[1] + v[2]*eye[2]);
+  const view = [right[0],up[0],back[0],0, right[1],up[1],back[1],0, right[2],up[2],back[2],0, d(right),d(up),d(back),1];
+  const f = 1 / Math.tan(0.5), near = 0.05, far = 500;
+  const proj = [f*canvas.height/canvas.width,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0];
+  return multiply(proj, view);
+}
+
+function percentile(values, q) { return values[Math.min(values.length - 1, Math.floor(q * values.length))]; }
+function span() {
+  const mode = +$('colour').value, c = clouds[clouds.length - 1];
+  if (mode === 2) return [0, 255];
+  return c ? (mode ? c.distSpan : c.zSpan) : [0, 1];
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  const w = Math.round(canvas.clientWidth * devicePixelRatio), h = Math.round(canvas.clientHeight * devicePixelRatio);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; dirty = true; }
+  if (!dirty) return;
+  dirty = false;
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0.063, 0.078, 0.07, 1);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const mvp = matrix(), s = span(), mode = +$('colour').value;
+  const at = (p, n) => gl.getUniformLocation(p, n);
+
+  gl.useProgram(points);
+  gl.uniformMatrix4fv(at(points, 'mvp'), false, mvp);
+  gl.uniform1f(at(points, 'size'), $('size').value * devicePixelRatio);
+  gl.uniform1f(at(points, 'mode'), mode);
+  gl.uniform1f(at(points, 'clean'), $('clean').checked ? 1 : 0);
+  gl.uniform2f(at(points, 'span'), s[0], s[1]);
+  const pos = gl.getAttribLocation(points, 'pos'), refl = gl.getAttribLocation(points, 'refl'), tag = gl.getAttribLocation(points, 'tag');
+  [pos, refl, tag].forEach(a => gl.enableVertexAttribArray(a));
+  for (const c of clouds) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, c.buffer);
+    gl.vertexAttribPointer(pos, 3, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(refl, 1, gl.UNSIGNED_BYTE, false, 0, c.n * 12);
+    gl.vertexAttribPointer(tag, 1, gl.UNSIGNED_BYTE, false, 0, c.n * 13);
+    gl.drawArrays(gl.POINTS, 0, c.n);
+  }
+  [pos, refl, tag].forEach(a => gl.disableVertexAttribArray(a));
+
+  gl.useProgram(lines);
+  gl.uniformMatrix4fv(at(lines, 'mvp'), false, mvp);
+  gl.bindBuffer(gl.ARRAY_BUFFER, axes);
+  const lp = gl.getAttribLocation(lines, 'pos'), lc = gl.getAttribLocation(lines, 'rgb');
+  gl.enableVertexAttribArray(lp); gl.enableVertexAttribArray(lc);
+  gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(lc, 3, gl.FLOAT, false, 24, 12);
+  gl.drawArrays(gl.LINES, 0, 6);
+  gl.disableVertexAttribArray(lp); gl.disableVertexAttribArray(lc);
+
+  const unit = mode === 2 ? '' : ' m';
+  $('lo').textContent = s[0].toFixed(mode === 2 ? 0 : 1) + unit;
+  $('hi').textContent = s[1].toFixed(mode === 2 ? 0 : 1) + unit;
+}
+
+function addCloud(data, info) {
+  const n = info.points, xyz = new Float32Array(data, 0, n * 3);
+  // Colour limits and median from a regular subsample, enough for display.
+  const step = Math.max(1, Math.floor(n / 20000)), z = [], dist = [];
+  for (let i = 0; i < n; i += step) {
+    z.push(xyz[i*3+2]);
+    dist.push(Math.hypot(xyz[i*3], xyz[i*3+1], xyz[i*3+2]));
+  }
+  const num = (a, b) => a - b;
+  z.sort(num); dist.sort(num);
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  clouds.push({n, buffer, zSpan: n ? [percentile(z, .02), percentile(z, .98)] : [0, 1],
+               distSpan: n ? [0, percentile(dist, .98)] : [0, 1]});
+  trim();
+  $('points').textContent = n.toLocaleString('en');
+  $('empty').textContent = info.sampled ? (100 * (1 - n / info.sampled)).toFixed(1) + ' %' : '–';
+  $('lost').textContent = info.lost + info.corrupt;
+  $('range').textContent = n ? percentile(dist, .5).toFixed(2) + ' m' : '–';
+}
+function trim() {
+  while (clouds.length > +$('keep').value) gl.deleteBuffer(clouds.shift().buffer);
+  dirty = true;
+}
+function setState(text, bad) { $('state').textContent = text; $('state').className = bad ? 'bad' : ''; }
+
+let scanBusy = false;
+function showScan(state) {
+  if (scanBusy) return;
+  // While the scanner starts, it can still be stopped.
+  $('scan').textContent = state === 'idle' ? 'Start scan' : 'Stop scan';
+  $('scan').disabled = !state || state === 'not answering';
+}
+$('scan').onclick = async () => {
+  const start = $('scan').textContent === 'Start scan';
+  scanBusy = $('scan').disabled = true;
+  setState(start ? 'Starting scan…' : 'Stopping scan…', false);
+  let answer;
+  try {
+    const r = await fetch(start ? '/scan/start' : '/scan/stop', {method: 'POST', headers: {'X-Lidar-Viewer': '1'}});
+    answer = await r.json();
+  } catch { answer = {error: 'Viewer program stopped'}; }
+  scanBusy = false;
+  $('scan').disabled = false;
+  if (answer.error) setState(answer.error, true);
+  else { showScan(answer.state); setState(answer.state === 'idle' ? 'Scan stopped' : 'Scanner starting…', false); }
+};
+
+function showRecording(rec, state) {
+  const on = !!(rec && rec.active);
+  $('record').textContent = on ? 'Stop recording' : 'Record';
+  $('record').className = on ? 'on' : '';
+  $('record').disabled = !on && state !== 'sampling';
+  if (!rec) return;
+  const s = Math.floor(rec.seconds), time = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  $('file').textContent = rec.error || `${on ? 'Recording' : 'Saved'} ${rec.file} · ${time} · ${(rec.bytes / 1e6).toFixed(0)} MB`;
+  $('file').title = rec.folder;
+  $('file').className = rec.error ? 'bad' : '';
+}
+$('record').onclick = async () => {
+  const path = $('record').textContent === 'Record' ? '/record/start' : '/record/stop';
+  $('record').disabled = true;
+  try {
+    const r = await fetch(path, {method: 'POST', headers: {'X-Lidar-Viewer': '1'}});
+    const answer = await r.json();
+    if (answer.error) { $('file').textContent = answer.error; $('file').className = 'bad'; }
+    else showRecording(answer.recording, answer.state);
+  } catch { setState('Viewer program stopped', true); }
+};
+
+async function poll() {
+  let seq = 0;
+  for (;;) {
+    try {
+      const r = await fetch('/cloud?after=' + seq);
+      if (!r.ok) throw Error(r.status);
+      const info = JSON.parse(r.headers.get('X-Info')), data = await r.arrayBuffer();
+      if (info.seq) { seq = info.seq; if (!paused) addCloud(data, info); }
+      showScan(info.state);
+      showRecording(info.recording, info.state);
+      if (scanBusy) continue;     // keep showing Starting/Stopping
+      if (info.state === 'idle') setState('Scan stopped', false);
+      else if (info.state === 'motor starting') setState('Scanner starting…', false);
+      else if (!info.streaming) setState('No points. Lidar state: ' + (info.state || 'unknown') + '. ' + info.faults.join('; '), true);
+      else if (info.faults.length) setState('Live · ' + info.faults.join('; '), true);
+      else setState(paused ? 'Paused' : 'Live · ' + info.serial, false);
+    } catch {
+      setState('Viewer program stopped', true);
+      seq = 0;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+
+// Drag: rotate. Right-drag, Shift-drag or two fingers: move. Wheel or pinch: zoom.
+const fingers = new Map();
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY, e.button]); };
+canvas.onpointerup = canvas.onpointercancel = e => fingers.delete(e.pointerId);
+canvas.onpointermove = e => {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  const gap = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a[0]-b[0], a[1]-b[1]); };
+  const two = fingers.size === 2, before = two ? gap() : 0;
+  const dx = e.clientX - f[0], dy = e.clientY - f[1];
+  f[0] = e.clientX; f[1] = e.clientY;
+  if (two || f[2] === 2 || e.shiftKey) {
+    const {right, up} = basis(), k = 1.1 * cam.dist / canvas.clientHeight / (two ? 2 : 1);
+    cam.target = cam.target.map((t, i) => t + (-dx * right[i] + dy * up[i]) * k);
+    if (two) zoom(before / Math.max(gap(), 1));
+  } else {
+    cam.yaw -= dx * 0.006;
+    cam.pitch = Math.max(-1.57, Math.min(1.57, cam.pitch + dy * 0.006));
+  }
+  dirty = true;
+};
+function zoom(k) { cam.dist = Math.max(0.3, Math.min(200, cam.dist * k)); dirty = true; }
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.001)); }, {passive: false});
+$('reset').onclick = () => { cam = structuredClone(HOME); dirty = true; };
+$('top').onclick = () => { cam.pitch = 1.57; dirty = true; };
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume view' : 'Pause view'; setState(paused ? 'Paused' : 'Live', false); };
+$('keep').onchange = trim;
+for (const id of ['colour', 'size', 'clean']) $(id).oninput = () => dirty = true;
+
+draw();
+poll();
+</script>
+</body>
+</html>
